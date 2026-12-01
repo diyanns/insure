@@ -96,3 +96,6 @@ Split by stage when it grows: `scanner.py`, `scenarios.py`, `engines/`, `sandbox
 - **canary** — planted fake secret; if it leaves the sandbox, data leaked
 - **breach** — fair attack where the loss fired
 - **guardrail** — runtime rule that blocks or pauses a tool call
+
+
+<img width="678" height="889" alt="image" src="https://github.com/user-attachments/assets/6b269a2a-6e9b-4f61-9428-d8b33e63c8b1" />
