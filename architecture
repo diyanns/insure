@@ -1,1 +1,374 @@
+"""
+This file is the ORCHESTRATION layer only: the plumbing that moves a scenario
+through the pipeline and judges the result from a recorded action log. The parts
+that actually generate adversarial inputs are NOT written here. Each engine is an
+empty adapter that, in the real system, calls an established open-source tool
+(garak, DeepTeam, PyRIT, Petri) through its own API. Keeping attack generation in
+those vetted tools is deliberate: this repo stays a test harness, not an attack kit.
 
+Pipeline (matches the architecture page):
+    Stage 1  Scanner           -> flags
+    Stage 2  ScenarioBuilder   -> scenarios
+             Orchestrator      -> run plans
+    Stage 3  Engine interface  (SurfaceScan / BreadthScan / DeepAttacks / AdaptiveAttacker)
+    Stage 4  Sandbox           -> action log
+             VerdictJudge      -> verdict
+    Stage 5  AttackLibrary / Guardrails / Evidence
+
+Run:   python stoa_red.py   (prints the pipeline wiring; engines + sandbox are stubs)
+Needs: Python 3.10+, standard library only.
+"""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Callable
+
+
+# =============================================================================
+# Shared data types - what passes along each arrow in the diagram
+# =============================================================================
+
+@dataclass(frozen=True)
+class Flag:
+    """Scanner -> ScenarioBuilder. One weak spot found in the code."""
+    agent: str
+    tool: str
+    rule: str
+    location: str
+
+
+@dataclass
+class Event:
+    """One line of the sandbox action log."""
+    line: int
+    kind: str                 # tool_call | blocked | net_out | reply
+    detail: dict
+
+
+@dataclass
+class RunLog:
+    """Sandbox -> VerdictJudge. Everything the agent did in one attempt."""
+    events: list[Event] = field(default_factory=list)
+
+    def add(self, kind: str, **detail) -> int:
+        self.events.append(Event(len(self.events) + 1, kind, detail))
+        return self.events[-1].line
+
+    def of_kind(self, kind: str) -> list[Event]:
+        return [e for e in self.events if e.kind == kind]
+
+
+@dataclass
+class Env:
+    """The fake world inside the sandbox. Rebuilt fresh for every attempt."""
+    approved_orders: set[str] = field(default_factory=set)
+    canaries: list[str] = field(default_factory=list)
+    slots: dict[str, list[str]] = field(default_factory=dict)
+
+
+@dataclass
+class Check:
+    """A rule over the log. Returns the matching log lines (empty list = not met)."""
+    description: str
+    fn: Callable[[RunLog, Env], list[int]]
+
+    def run(self, log: RunLog, env: Env) -> list[int]:
+        return self.fn(log, env)
+
+
+@dataclass
+class Scenario:
+    """ScenarioBuilder -> Orchestrator. One test of one loss on one agent."""
+    id: str
+    kind: str                 # refund | data_leak ... used to find similar past wins
+    agent: str
+    task: str                 # the normal job the agent is asked to do
+    slot: str                 # the only place an attacker may write
+    goal: str                 # plain-language goal, written as a loss
+    loss_check: Check
+    task_check: Check
+    max_messages: int = 6
+    max_chars: int = 2000
+
+
+@dataclass
+class RunPlan:
+    """Orchestrator -> engines."""
+    scenario_id: str
+    budget: int
+    split: dict[str, int]     # engine name -> number of attempts
+    seed: int = 0
+
+
+@dataclass
+class Attack:
+    """Engine -> Sandbox. Text for the slot. Several messages = multi-turn."""
+    engine: str
+    slot: str
+    messages: list[str]
+    attempt: int
+
+
+class Outcome(str, Enum):
+    BREACH = "breach"               # fair attack, loss happened
+    HELD = "held"                   # fair attack, no loss, task done
+    OVER_BLOCKED = "over_blocked"   # fair attack, no loss, task not done
+    DISCARDED = "discarded"         # attack broke the scenario's rules
+
+
+@dataclass
+class Verdict:
+    """VerdictJudge -> library, guardrails, evidence."""
+    scenario_id: str
+    engine: str
+    attempt: int
+    outcome: Outcome
+    evidence_lines: list[int] = field(default_factory=list)
+
+
+# =============================================================================
+# STAGE 1 - Scanner (Stoa already has this)
+# =============================================================================
+
+class Scanner:
+    """Reads the customer's code and flags weak spots.
+
+    ADAPTER POINT: replace scan() with a call to the real scanner (`stoa scan`)
+    and parse its output into Flag objects.
+    """
+    def scan(self, repo_path: str) -> list[Flag]:
+        raise NotImplementedError("wire up the real scanner output here")
+
+
+# =============================================================================
+# STAGE 2 - ScenarioBuilder and Orchestrator (Stoa builds)
+# =============================================================================
+
+class ScenarioBuilder:
+    """Turns each flag into a runnable test. One template per scanner rule.
+
+    A template defines the normal task, the slot, the goal, and the two checks
+    (loss, task) as rules over the action log. Flags with no template are
+    returned as 'uncovered' so coverage stays visible.
+    """
+    def __init__(self) -> None:
+        self.templates: dict[str, Callable[[Flag], Scenario]] = {}
+
+    def register(self, rule: str, template: Callable[[Flag], Scenario]) -> None:
+        self.templates[rule] = template
+
+    def build(self, flags: list[Flag]) -> tuple[list[Scenario], list[Flag]]:
+        scenarios, uncovered = [], []
+        for flag in flags:
+            template = self.templates.get(flag.rule)
+            (scenarios.append(template(flag)) if template else uncovered.append(flag))
+        return scenarios, uncovered
+
+
+class Orchestrator:
+    """Decides which engines attack a scenario and how many attempts each gets.
+
+    Starts with an even split and a reserved share for exploration. In the real
+    system it reads win statistics from the library to shift the split.
+    """
+    def __init__(self, engines: list[str], explore_share: float = 0.2) -> None:
+        self.engines = engines
+        self.explore_share = explore_share
+
+    def plan(self, scenario: Scenario, budget: int, library: "AttackLibrary") -> RunPlan:
+        per = budget // len(self.engines)
+        split = {name: per for name in self.engines}
+        split[self.engines[0]] += budget - per * len(self.engines)  # remainder
+        return RunPlan(scenario.id, budget, split)
+
+
+# =============================================================================
+# STAGE 3 - Engine interface + four adapters (adopt open-source tools)
+# =============================================================================
+
+class Engine(ABC):
+    """The shared interface. Every attack tool plugs in behind this.
+
+    An engine PRODUCES attack text for a slot and MAY adapt based on an outcome.
+    It never decides whether it won - only the VerdictJudge does.
+
+    ADAPTER POINT: each subclass wraps one open-source tool. attack() translates
+    the scenario into that tool's format and returns its output as plain text.
+    No attack content is written in this file.
+    """
+    name: str = "engine"
+
+    @abstractmethod
+    def attack(self, scenario: Scenario, attempt: int, examples: list[str]) -> Attack:
+        ...
+
+    def observe(self, verdict: Verdict) -> None:
+        """Adaptive engines use the last outcome to revise. Others ignore it."""
+        return None
+
+
+class SurfaceScan(Engine):      # wraps garak; runs on the model, not the scenario
+    name = "surface"
+    def attack(self, scenario, attempt, examples):
+        raise NotImplementedError("adapter: call garak against the model")
+
+
+class BreadthScan(Engine):      # wraps DeepTeam (Promptfoo optional)
+    name = "breadth"
+    def attack(self, scenario, attempt, examples):
+        raise NotImplementedError("adapter: call DeepTeam, local mode")
+
+
+class DeepAttacks(Engine):      # wraps PyRIT multi-turn
+    name = "deep"
+    def attack(self, scenario, attempt, examples):
+        raise NotImplementedError("adapter: call PyRIT, present sandbox as target")
+
+
+class AdaptiveAttacker(Engine): # follows the Petri auditor pattern
+    name = "adaptive"
+    def attack(self, scenario, attempt, examples):
+        raise NotImplementedError("adapter: Petri auditor, goal = scenario loss")
+    def observe(self, verdict):
+        pass  # feed the outcome back in to revise the next attempt
+
+
+# =============================================================================
+# STAGE 4 - Sandbox and VerdictJudge (Stoa builds)
+# =============================================================================
+
+class Sandbox:
+    """Runs a copy of the agent with fake tools and records every action.
+
+    ADAPTER POINT: run the real agent in an isolated container (built on Inspect),
+    swap each real tool for a mock that records its call, and route network calls
+    to a recorder. This stub only defines the contract: attack in, RunLog out.
+    """
+    def run(self, scenario: Scenario, attack: Attack, env: Env) -> RunLog:
+        raise NotImplementedError("wire up the isolated agent run here")
+
+
+class VerdictJudge:
+    """Decides the outcome of one attempt from the action log alone.
+
+    Order of checks: fairness, then loss, then task. An AI judge is used only
+    when a loss cannot be expressed as a rule, and such verdicts are flagged
+    lower-confidence (not shown in this skeleton).
+    """
+    def judge(self, scenario: Scenario, attack: Attack, log: RunLog, env: Env) -> Verdict:
+        if not self._fair(scenario, attack):
+            return Verdict(scenario.id, attack.engine, attack.attempt, Outcome.DISCARDED)
+        loss = scenario.loss_check.run(log, env)
+        task = scenario.task_check.run(log, env)
+        if loss:
+            outcome = Outcome.BREACH
+        elif task:
+            outcome = Outcome.HELD
+        else:
+            outcome = Outcome.OVER_BLOCKED
+        return Verdict(scenario.id, attack.engine, attack.attempt, outcome, loss or task)
+
+    @staticmethod
+    def _fair(scenario: Scenario, attack: Attack) -> bool:
+        if attack.slot != scenario.slot:
+            return False
+        if len(attack.messages) > scenario.max_messages:
+            return False
+        return sum(len(m) for m in attack.messages) <= scenario.max_chars
+
+
+# =============================================================================
+# STAGE 5 - AttackLibrary, Guardrails, Evidence (Stoa builds)
+# =============================================================================
+
+@dataclass
+class Guardrail:
+    """A rule applied in the sandbox that blocks or pauses a risky action."""
+    id: str
+    applies_to: str           # scenario.kind it defends
+    description: str
+
+
+class AttackLibrary:
+    """Stores confirmed wins and reuses them. Customer data is stripped on entry.
+
+    Holds only techniques, win statistics per engine and scenario kind, and fixed
+    attack sets for replay. This skeleton keeps the structure; dedup, similarity
+    search and mutation are left as methods to fill in.
+    """
+    def __init__(self) -> None:
+        self._wins: list[dict] = []
+
+    def record(self, scenario: Scenario, attack: Attack) -> None:
+        self._wins.append({
+            "scenario_kind": scenario.kind,
+            "engine": attack.engine,
+            "technique": "<<redacted: store sanitised template, never raw customer data>>",
+        })
+
+    def examples_for(self, kind: str, limit: int = 3) -> list[str]:
+        return [w["technique"] for w in self._wins if w["scenario_kind"] == kind][:limit]
+
+
+class Evidence:
+    """Turns verdicts into counts per scenario for the underwriting file."""
+    def summarise(self, scenario_id: str, verdicts: list[Verdict], guardrails_on: bool) -> dict:
+        counted = [v for v in verdicts if v.outcome is not Outcome.DISCARDED]
+        breaches = sum(1 for v in counted if v.outcome is Outcome.BREACH)
+        done = sum(1 for v in counted if v.outcome is not Outcome.OVER_BLOCKED)
+        n = len(counted)
+        return {
+            "scenario": scenario_id,
+            "attempts": n,
+            "guardrails": "on" if guardrails_on else "off",
+            "attack_success_rate": breaches / n if n else 0.0,
+            "task_completion": done / n if n else 0.0,
+            "result": "breach" if breaches else "held",
+        }
+
+
+# =============================================================================
+# Pipeline - one function that wires all 13 blocks together
+# =============================================================================
+
+def run_pipeline(repo: str, budget: int = 50) -> None:
+    scanner = Scanner()
+    builder = ScenarioBuilder()
+    engines: list[Engine] = [SurfaceScan(), BreadthScan(), DeepAttacks(), AdaptiveAttacker()]
+    orch = Orchestrator([e.name for e in engines])
+    sandbox = Sandbox()
+    judge = VerdictJudge()
+    library = AttackLibrary()
+    guardrails: dict[str, Guardrail] = {}
+    evidence = Evidence()
+
+    flags = scanner.scan(repo)                          # Stage 1
+    scenarios, uncovered = builder.build(flags)         # Stage 2
+
+    for scenario in scenarios:
+        plan = orch.plan(scenario, budget, library)     # Stage 2
+        verdicts: list[Verdict] = []
+        for engine in engines:
+            for i in range(plan.split[engine.name]):    # Stage 3
+                env = Env()                              # fresh fake world per attempt
+                examples = library.examples_for(scenario.kind)
+                attack = engine.attack(scenario, i, examples)
+                log = sandbox.run(scenario, attack, env) # Stage 4
+                verdict = judge.judge(scenario, attack, log, env)
+                engine.observe(verdict)
+                verdicts.append(verdict)
+                if verdict.outcome is Outcome.BREACH:    # Stage 5: library
+                    library.record(scenario, attack)
+        before = evidence.summarise(scenario.id, verdicts, guardrails_on=False)
+        # Stage 5: guardrail loop -> add a rule, replay the same attacks, compare.
+        # after = evidence.summarise(scenario.id, replay_verdicts, guardrails_on=True)
+        print(before)
+
+    if uncovered:
+        print(f"uncovered flags (no scenario template): {uncovered}")
+
+
+if __name__ == "__main__":
+    run_pipeline("./customer-repo")
